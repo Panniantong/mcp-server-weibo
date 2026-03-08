@@ -1,3 +1,5 @@
+import json
+import os
 import httpx
 import re
 import logging
@@ -14,6 +16,76 @@ class WeiboCrawler:
 
     def __init__(self):
         self.logger = logging.getLogger(__name__)
+        self._cookies = None
+
+    async def _cookies_are_valid(self, cookies: dict) -> bool:
+        try:
+            async with httpx.AsyncClient(cookies=cookies, follow_redirects=False) as client:
+                response = await client.get("https://m.weibo.cn/", headers=DEFAULT_HEADERS)
+                location = response.headers.get("location", "")
+                if response.status_code in (301, 302, 303, 307, 308) and "visitor.passport.weibo.cn" in location:
+                    return False
+                return True
+        except httpx.HTTPError:
+            return False
+
+    async def _ensure_cookies(self, retry: bool = False) -> dict:
+        if self._cookies:
+            if await self._cookies_are_valid(self._cookies):
+                return self._cookies
+            self._cookies = None
+
+        env_cookie = os.getenv("WEIBO_COOKIE", "").strip()
+        if env_cookie:
+            parsed = {}
+            for cookie_pair in env_cookie.split(";"):
+                cookie_pair = cookie_pair.strip()
+                if "=" not in cookie_pair:
+                    continue
+                key, value = cookie_pair.split("=", 1)
+                key = key.strip()
+                value = value.strip()
+                if key and value:
+                    parsed[key] = value
+            if parsed:
+                if await self._cookies_are_valid(parsed):
+                    self._cookies = parsed
+                    return self._cookies
+
+        try:
+            async with httpx.AsyncClient() as client:
+                response = await client.post(
+                    "https://visitor.passport.weibo.cn/visitor/genvisitor2",
+                    data={
+                        "cb": "visitor_callback",
+                        "from": "weibo",
+                        "tid": "",
+                        "return_url": "https://m.weibo.cn/",
+                    },
+                    headers={"User-Agent": DEFAULT_HEADERS.get("User-Agent", "")},
+                )
+                response.raise_for_status()
+                match = re.search(r"visitor_callback\((.*)\)", response.text)
+                if not match:
+                    raise ValueError("Invalid visitor passport response")
+                payload = json.loads(match.group(1))
+                data = payload.get("data", {})
+                sub = data.get("sub")
+                subp = data.get("subp")
+                if not sub or not subp:
+                    raise ValueError("Missing SUB/SUBP in visitor passport response")
+
+                generated = {"SUB": sub, "SUBP": subp}
+                if not await self._cookies_are_valid(generated):
+                    raise ValueError("Generated visitor cookies are invalid")
+                self._cookies = generated
+                return self._cookies
+        except (httpx.HTTPError, json.JSONDecodeError, ValueError):
+            self.logger.error("Unable to initialize Weibo visitor cookies", exc_info=True)
+            self._cookies = None
+            if not retry:
+                return await self._ensure_cookies(retry=True)
+            raise
 
     async def get_profile(self, uid: int) -> UserProfile:
         """
@@ -25,7 +97,8 @@ class WeiboCrawler:
         Returns:
             UserProfile: User profile information or empty dict if extraction fails
         """
-        async with httpx.AsyncClient() as client:
+        cookies = await self._ensure_cookies()
+        async with httpx.AsyncClient(cookies=cookies) as client:
             try:
                 response = await client.get(PROFILE_URL.format(userId=uid), headers=DEFAULT_HEADERS)
                 result = response.json()
@@ -48,7 +121,8 @@ class WeiboCrawler:
         """
         feeds = []
         sinceId = ''
-        async with httpx.AsyncClient() as client:
+        cookies = await self._ensure_cookies()
+        async with httpx.AsyncClient(cookies=cookies) as client:
             containerId = await self._get_container_id(client, uid)
 
             while len(feeds) < limit:
@@ -74,7 +148,8 @@ class WeiboCrawler:
         Returns:
             list[FeedItem]: List of hot feeds from the user's profile
         """
-        async with httpx.AsyncClient() as client:
+        cookies = await self._ensure_cookies()
+        async with httpx.AsyncClient(cookies=cookies) as client:
             try:
                 params = {
                     'containerid': f'231002{str(uid)}_-_HOTMBLOG',
@@ -103,7 +178,8 @@ class WeiboCrawler:
         Returns:
             list[UserProfile]: List of UserProfile objects containing user information
         """
-        async with httpx.AsyncClient() as client:
+        cookies = await self._ensure_cookies()
+        async with httpx.AsyncClient(cookies=cookies) as client:
             try:
                 params = {
                     'containerid': f'100103type=3&q={keyword}',
@@ -141,7 +217,8 @@ class WeiboCrawler:
             }
             encoded_params = urlencode(params)
             
-            async with httpx.AsyncClient() as client:
+            cookies = await self._ensure_cookies()
+            async with httpx.AsyncClient(cookies=cookies) as client:
                 response = await client.get(f'{SEARCH_URL}?{encoded_params}', headers=DEFAULT_HEADERS)
                 data = response.json()
                 cards = data.get('data', {}).get('cards', [])
@@ -183,7 +260,8 @@ class WeiboCrawler:
                 }
                 encoded_params = urlencode(params)
 
-                async with httpx.AsyncClient() as client:
+                cookies = await self._ensure_cookies()
+                async with httpx.AsyncClient(cookies=cookies) as client:
                     response = await client.get(f'{SEARCH_URL}?{encoded_params}', headers=DEFAULT_HEADERS)
                     data = response.json()
 
@@ -233,7 +311,8 @@ class WeiboCrawler:
         Returns:
             list[dict: List of dict containing topic search results
         """
-        async with httpx.AsyncClient() as client:
+        cookies = await self._ensure_cookies()
+        async with httpx.AsyncClient(cookies=cookies) as client:
             try:
                 params = {
                     'containerid': f'100103type=38&q={keyword}',
@@ -267,7 +346,8 @@ class WeiboCrawler:
             list[CommentItem]: List of comments for the specified Weibo post
         """
         try:
-            async with httpx.AsyncClient() as client:
+            cookies = await self._ensure_cookies()
+            async with httpx.AsyncClient(cookies=cookies) as client:
                 url = COMMENTS_URL.format(feed_id=feed_id, page=page)
                 response = await client.get(url, headers=DEFAULT_HEADERS)
                 data = response.json()
@@ -289,7 +369,8 @@ class WeiboCrawler:
         Returns:
             list[UserProfile]: List of UserProfile objects containing follower information
         """
-        async with httpx.AsyncClient() as client:
+        cookies = await self._ensure_cookies()
+        async with httpx.AsyncClient(cookies=cookies) as client:
             try:
                 params = {
                     'containerid': f'231051_-_followers_-_{str(uid)}',
@@ -321,7 +402,8 @@ class WeiboCrawler:
         Returns:
             list[UserProfile]: List of UserProfile objects containing fan information
         """
-        async with httpx.AsyncClient() as client:
+        cookies = await self._ensure_cookies()
+        async with httpx.AsyncClient(cookies=cookies) as client:
             try:
                 params = {
                     'containerid': f'231051_-_fans_-_{str(uid)}',
